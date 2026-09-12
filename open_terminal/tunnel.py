@@ -81,24 +81,15 @@ def environ(owner, headers, tunnel_id=None):
 
 def install_skill(home, username=None):
     """Link the `owui` skill into the user's skill folders, leaving any `owui` skill of their own."""
-    account = None
-    if username and hasattr(os, "getuid") and os.getuid() == 0:
-        import pwd
-
-        account = pwd.getpwnam(username)
+    if username:
+        return  # Do not write into another user's skill directories as the service.
     for folder in SKILL_DIRS:
         link = Path(home) / folder / "owui"
         if link.exists() or link.is_symlink():
             continue
         try:
-            created = [p for p in reversed(link.parents) if not p.exists()]
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(SKILL, target_is_directory=True)
-            if account:
-                # Created as root in another user's home: hand it to them.
-                for path in created:
-                    os.chown(path, account.pw_uid, account.pw_gid)
-                os.lchown(link, account.pw_uid, account.pw_gid)
         except OSError:
             # A home this server can't write to, or no symlinks: agents just won't find the skill.
             pass

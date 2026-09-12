@@ -161,12 +161,21 @@ async def log_process(background_process, on_finish=None) -> None:
         try:
             background_process.exit_code = await runner.wait()
         finally:
-            runner.close()
+            from open_terminal import execution as execution_runtime
+
+            if execution_runtime.enabled():
+                await execution_runtime.async_call(runner.close)
+            else:
+                runner.close()
             if background_process.status == "running":
                 background_process.status = "killed" if background_process.kill_requested else "done"
             if writer:
                 try:
-                    await writer.write(json.dumps({"type": "end", "exit_code": background_process.exit_code, "log_rotated": writer.rotated, "ts": time.time()}) + "\n")
+                    end = {"type": "end", "exit_code": background_process.exit_code,
+                           "log_rotated": writer.rotated, "ts": time.time()}
+                    if execution := runner.execution_info:
+                        end.update(execution=execution, end_reason=execution.get("end_reason"))
+                    await writer.write(json.dumps(end) + "\n")
                     await writer.flush()
                 finally:
                     await writer.close()

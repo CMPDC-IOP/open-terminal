@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
 
+from open_terminal import execution as execution_runtime
 from open_terminal.env import sanitized_environ
 from open_terminal.utils import gitea, gitlab
 
@@ -73,6 +74,8 @@ def stop(process):
 
 class GitRepository:
     def __init__(self, fs, directory, cwd=None):
+        if execution_runtime.enabled():
+            raise HTTPException(503, "Git operations are unavailable in cgroup mode")
         self.fs = fs
         self.root = self.checked_path(fs.resolve_path(directory, cwd=cwd))
 
