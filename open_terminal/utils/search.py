@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 import tempfile
 
+from open_terminal import execution as execution_runtime
+from open_terminal.utils.service_processes import run_helper
 from open_terminal.utils.limits import CHUNK_SIZE
 
 
@@ -46,9 +48,10 @@ def disk_database():
 def search_entries(fs, root, show_hidden=False, *, git_files_as_files=False):
     with tempfile.TemporaryFile() as output:
         try:
-            result = subprocess.run(
+            result = run_helper(
                 ["git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z", "--", "."],
                 stdout=output, stderr=subprocess.DEVNULL,
+                **({"user": fs.username} if execution_runtime.enabled() else {}),
             )
         except OSError:
             result = None
@@ -76,7 +79,7 @@ def search_entries(fs, root, show_hidden=False, *, git_files_as_files=False):
 
 
 @contextmanager
-def matching_files(query, root, show_hidden):
+def matching_files(query, root, show_hidden, *, username=None):
     """Use rg's ignore rules without its potentially enormous JSON submatch arrays."""
     rg = shutil.which("rg")
     if not rg:
@@ -87,7 +90,10 @@ def matching_files(query, root, show_hidden):
         if show_hidden:
             args.append("--hidden")
         try:
-            result = subprocess.run([*args, "--", query, root], stdout=output, stderr=subprocess.DEVNULL)
+            result = run_helper(
+                [*args, "--", query, root], stdout=output, stderr=subprocess.DEVNULL,
+                **({"user": username} if execution_runtime.enabled() else {}),
+            )
         except OSError:
             result = None
         if result is None or result.returncode not in (0, 1):

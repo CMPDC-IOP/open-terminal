@@ -35,7 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-notebooks = ["nbclient>=0.10.0", "ipykernel>=6.0.0"]
+notebooks = ["nbclient>=0.10.0", "jupyter-client>=8.0.0", "ipykernel>=6.0.0"]
 mcp = ["fastmcp>=4.0.0"]
 
 [project.scripts]

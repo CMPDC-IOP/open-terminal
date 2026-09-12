@@ -1,7 +1,6 @@
 """Streaming I/O helpers with cancellation-safe resource cleanup."""
 
 import asyncio
-import os
 
 from fastapi import HTTPException
 
@@ -37,59 +36,43 @@ class NormalizeNullQueryMiddleware:
 
 async def run_worker(command, payload=None, *, request=None, timeout=60, **options):
     """Run document work with cancellation and process-group cleanup."""
-    import signal
-    import subprocess
+    from open_terminal.utils.service_processes import open_helper
 
-    process = await asyncio.create_subprocess_exec(
-        *command, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL,
-        start_new_session=os.name != "nt", **options,
-    )
+    async with open_helper(
+        *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, **options,
+    ) as process:
+        async def exchange():
+            if payload:
+                process.stdin.write(payload)
+                await process.stdin.drain()
+            process.stdin.close()
+            output = bytearray()
+            while chunk := await process.stdout.read(CHUNK_SIZE):
+                output.extend(chunk)
+            await process.wait()
+            if process.returncode:
+                raise HTTPException(422, "Document worker failed. Check that the document libraries are installed and the files are readable.")
+            return bytes(output)
 
-    async def exchange():
-        if payload:
-            process.stdin.write(payload)
-            await process.stdin.drain()
-        process.stdin.close()
-        output = bytearray()
-        while chunk := await process.stdout.read(CHUNK_SIZE):
-            output.extend(chunk)
-        await process.wait()
-        if process.returncode:
-            raise HTTPException(422, "Document worker failed. Check that the document libraries are installed and the files are readable.")
-        return bytes(output)
-
-    async def disconnected():
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-
-    task = asyncio.create_task(exchange())
-    disconnect = asyncio.create_task(disconnected()) if request else None
-    try:
-        done, _ = await asyncio.wait(
-            {task, disconnect} if disconnect else {task},
-            timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not done:
-            raise HTTPException(408, "Document operation exceeded its execution deadline.")
-        if disconnect and disconnect in done:
-            raise HTTPException(499, "Document operation cancelled.")
-        return await task
-    finally:
-        if os.name != "nt":
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+        async def disconnected():
+            while (await request.receive())["type"] != "http.disconnect":
                 pass
-        elif process.returncode is None:
-            process.kill()
-        task.cancel()
-        if disconnect:
-            disconnect.cancel()
-        await asyncio.gather(*([task, disconnect] if disconnect else [task]), return_exceptions=True)
-        process.stdin.close()
-        # A paused stdout transport can keep Process.wait() pending even
-        # after SIGKILL. Discard remaining bounded pipe chunks before reaping.
-        while await process.stdout.read(CHUNK_SIZE):
-            pass
-        await process.wait()
+
+        task = asyncio.create_task(exchange())
+        disconnect = asyncio.create_task(disconnected()) if request else None
+        try:
+            done, _ = await asyncio.wait(
+                {task, disconnect} if disconnect else {task},
+                timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise HTTPException(408, "Document operation exceeded its execution deadline.")
+            if disconnect and disconnect in done:
+                raise HTTPException(499, "Document operation cancelled.")
+            return await task
+        finally:
+            task.cancel()
+            if disconnect:
+                disconnect.cancel()
+            await asyncio.gather(*([task, disconnect] if disconnect else [task]), return_exceptions=True)
