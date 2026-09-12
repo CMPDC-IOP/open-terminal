@@ -13,6 +13,7 @@ import aiofiles.os
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -32,6 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.formparsers import MultiPartParser, MultiPartException, parse_options_header
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from open_terminal import execution as execution_runtime
 from open_terminal.agents import discovery as agent_discovery, sessions as agent_sessions
 from open_terminal.agents.router import router as agent_router
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
@@ -40,6 +42,8 @@ from open_terminal.env import sanitized_environ
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
 from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
 from open_terminal.utils.limits import (CHUNK_SIZE, NormalizeNullQueryMiddleware, run_io, run_worker)
+from open_terminal.utils.compute_environment import compute_thread_environment, with_compute_thread_defaults
+from open_terminal.utils.service_processes import HelpersBusy
 from open_terminal.utils.file_compare import CompareRequest, run_comparison
 from open_terminal.utils.git import GitRepository
 from open_terminal.utils.system import collect_system_info, foreground_process
@@ -164,15 +168,23 @@ def get_file_browser_root(fs: UserFS) -> dict[str, str] | None:
     return {"path": root_path, "label": label}
 
 
-async def _preview_pdf(target: str) -> str | None:
+async def _preview_pdf(target: str, username: str | None = None) -> str | None:
     libreoffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not libreoffice:
         return None
     with tempfile.TemporaryDirectory() as tmpdir:
+        options = {}
+        if execution_runtime.enabled():
+            if not username:
+                raise PermissionError("Isolated user is required")
+            import pwd
+            account = pwd.getpwnam(username)
+            os.chown(tmpdir, account.pw_uid, -1)
+            options["user"] = account.pw_uid
         await run_worker([
             libreoffice, "--headless", "--nologo", "--nofirststartwizard",
             "--nodefault", "--nolockcheck", "--convert-to", "pdf", "--outdir", tmpdir, target,
-        ])
+        ], **options)
         pdf = os.path.join(tmpdir, os.path.splitext(os.path.basename(target))[0] + ".pdf")
         if not os.path.isfile(pdf):
             matches = sorted(name for name in os.listdir(tmpdir) if name.lower().endswith(".pdf"))
@@ -191,34 +203,38 @@ async def _preview_pdf(target: str) -> str | None:
 
 @asynccontextmanager
 async def lifespan(app):
+    await execution_runtime.async_call(execution_runtime.initialize)
     maintenance = asyncio.create_task(_maintenance_loop())
     try:
         yield
     finally:
-        maintenance.cancel()
-        await asyncio.gather(maintenance, return_exceptions=True)
-        await agent_discovery.shutdown()
-        await agent_sessions.shutdown()
-        for process in list(_processes.values()):
-            if process.finished_at is None:
-                await process.runner.kill(force=True)
-        await asyncio.gather(*(p.log_task for p in _processes.values() if p.log_task), return_exceptions=True)
-        if ENABLE_TERMINAL:
-            for sid in list(_terminal_sessions):
-                await _cleanup_session(sid)
-        if ENABLE_NOTEBOOKS:
-            from open_terminal.utils.notebooks import shutdown_notebooks
-            await shutdown_notebooks()
-        if ENABLE_BROWSER:
-            from open_terminal.browser.router import shutdown as shutdown_browsers
-            await shutdown_browsers()
-        if ENABLE_DESKTOP:
-            from open_terminal.desktop.router import shutdown as shutdown_desktops
-            await shutdown_desktops()
-        global _port_proxy_client
-        if _port_proxy_client is not None:
-            await _port_proxy_client.aclose()
-            _port_proxy_client = None
+        try:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
+            await agent_discovery.shutdown()
+            await agent_sessions.shutdown()
+            for process in list(_processes.values()):
+                if process.finished_at is None:
+                    await process.runner.kill(force=True)
+            await asyncio.gather(*(p.log_task for p in _processes.values() if p.log_task), return_exceptions=True)
+            if ENABLE_TERMINAL:
+                for sid in list(_terminal_sessions):
+                    await _cleanup_session(sid)
+            if ENABLE_NOTEBOOKS:
+                from open_terminal.utils.notebooks import shutdown_notebooks
+                await shutdown_notebooks()
+            if ENABLE_BROWSER and not execution_runtime.enabled():
+                from open_terminal.browser.router import shutdown as shutdown_browsers
+                await shutdown_browsers()
+            if ENABLE_DESKTOP and not execution_runtime.enabled():
+                from open_terminal.desktop.router import shutdown as shutdown_desktops
+                await shutdown_desktops()
+            global _port_proxy_client
+            if _port_proxy_client is not None:
+                await _port_proxy_client.aclose()
+                _port_proxy_client = None
+        finally:
+            await execution_runtime.async_call(execution_runtime.shutdown)
 
 
 app = FastAPI(
@@ -227,7 +243,8 @@ app = FastAPI(
     description="A remote machine API.",
     version=_pkg_version("open-terminal"),
 )
-app.include_router(agent_router)
+if not execution_runtime.enabled():
+    app.include_router(agent_router)
 app.add_middleware(NormalizeNullQueryMiddleware)
 app.add_middleware(
     BrowserCORSMiddleware,
@@ -458,7 +475,8 @@ def _cleanup_log_files(active_paths):
 
 async def _maintenance_loop():
     while True:
-        await agent_sessions.maintain()
+        if not execution_runtime.enabled():
+            await agent_sessions.maintain()
         _cleanup_expired()
         _expire_session_cwds()
         if ENABLE_TERMINAL:
@@ -516,11 +534,11 @@ async def get_config():
             "terminal": ENABLE_TERMINAL,
             "notebooks": ENABLE_NOTEBOOKS,
             "system": ENABLE_SYSTEM_PROMPT,
-            "git": shutil.which("git") is not None,
+            "git": not execution_runtime.enabled() and shutil.which("git") is not None,
             "events": True,
-            "agents": bool(agent_sessions.PROVIDERS),
-            "browser": ENABLE_BROWSER,
-            "desktop": ENABLE_DESKTOP and desktop_available(),
+            "agents": not execution_runtime.enabled() and bool(agent_sessions.PROVIDERS),
+            "browser": ENABLE_BROWSER and not execution_runtime.enabled(),
+            "desktop": ENABLE_DESKTOP and not execution_runtime.enabled() and desktop_available(),
         },
     }
 
@@ -1007,7 +1025,9 @@ async def view_file(
         if ext in (".docx", ".pptx"):
             try:
                 fs._check_path(target)
-                pdf = await _preview_pdf(target)
+                pdf = await _preview_pdf(target, fs.username)
+            except HelpersBusy:
+                raise
             except Exception:
                 log.exception("Rendered preview failed for %s", target)
                 pdf = None
@@ -1387,7 +1407,7 @@ async def match_files(
                     "type": entry_type, "name_match": score < 4, "content_matches": content_matches,
                 })
 
-        with matching_files(query, target, show_hidden) as rg_matches:
+        with matching_files(query, target, show_hidden, username=fs.username) as rg_matches:
             return ranked_page(candidates(), offset, limit)
 
     return await run_io(_matches_sync)
@@ -1722,17 +1742,24 @@ async def archive_paths(
 async def list_processes(http_request: Request):
     _cleanup_expired()
     return [
-        {
-            "id": background_process.id,
-            "command": background_process.command,
-            "status": background_process.status,
-            "exit_code": background_process.exit_code,
-            "log_path": background_process.log_path,
-        }
+        _process_response(background_process)
         for background_process in _processes.values()
         if background_process.user_id == http_request.headers.get("x-user-id", "")
         and background_process.session_id == http_request.headers.get("x-session-id", "")
     ]
+
+
+def _process_response(background_process: BackgroundProcess) -> dict:
+    response = {
+        "id": background_process.id,
+        "command": background_process.command,
+        "status": background_process.status,
+        "exit_code": background_process.exit_code,
+        "log_path": background_process.log_path,
+    }
+    if execution := background_process.runner.execution_info:
+        response["execution"] = execution
+    return response
 
 
 async def _stream_websocket(ws, send):
@@ -1849,6 +1876,8 @@ async def execute(
         ge=1,
     ),
 ):
+    if execution_runtime.enabled() and not http_request.headers.get("x-user-id", "").strip():
+        raise HTTPException(status_code=403, detail="X-User-Id is required")
     _cleanup_expired()
     fs = get_filesystem(http_request)
     session_id = http_request.headers.get("x-session-id")
@@ -1860,7 +1889,7 @@ async def execute(
     )
 
     env = request.env
-    if ENABLE_DESKTOP:
+    if ENABLE_DESKTOP and not execution_runtime.enabled():
         from open_terminal.desktop.router import desktops
 
         desktop = desktops.get((http_request.headers.get("x-user-id", ""), fs.home))
@@ -1868,7 +1897,11 @@ async def execute(
             # Lets windows opened by commands appear on the user's running desktop.
             env = {**desktop.command_env, **(request.env or {})}
 
-    runner = await create_runner(request.command, cwd, env, run_as_user=fs.username)
+    with execution_runtime.queue_request(http_request):
+        runner = await create_runner(
+            request.command, cwd, env, run_as_user=fs.username,
+            owner=http_request.headers.get("x-user-id"),
+        )
 
     process_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     log_path = os.path.join(LOG_DIR, "processes", f"{process_id}.jsonl")
@@ -1891,14 +1924,9 @@ async def execute(
         except asyncio.TimeoutError:
             pass
 
-    return await log_response(background_process.log_path, {
-        "id": process_id,
-        "command": request.command,
-        "cwd": cwd,
-        "status": background_process.status,
-        "exit_code": background_process.exit_code,
-        "log_path": background_process.log_path,
-    }, offset=0, tail=tail)
+    response = _process_response(background_process)
+    response["cwd"] = cwd
+    return await log_response(background_process.log_path, response, offset=0, tail=tail)
 
 
 @app.get(
@@ -1944,13 +1972,10 @@ async def get_status(
         except asyncio.TimeoutError:
             pass
 
-    return await log_response(background_process.log_path, {
-        "id": background_process.id,
-        "command": background_process.command,
-        "status": background_process.status,
-        "exit_code": background_process.exit_code,
-        "log_path": background_process.log_path,
-    }, offset=offset, tail=tail)
+    return await log_response(
+        background_process.log_path, _process_response(background_process),
+        offset=offset, tail=tail,
+    )
 
 
 @app.post(
@@ -2174,7 +2199,7 @@ if ENABLE_TERMINAL:
     _terminal_sessions: dict[str, dict] = {}
 
 
-    async def _cleanup_session(session_id: str):
+    async def _cleanup_session(session_id: str, *, reason: str = "completed"):
         """Clean up a terminal session's resources.
 
         For PTY sessions the shell is spawned with ``start_new_session=True``,
@@ -2201,6 +2226,9 @@ if ENABLE_TERMINAL:
                 pass
 
             process = session["process"]
+            if execution_runtime.enabled():
+                await execution_runtime.async_call(execution_runtime.stop, process, reason=reason)
+                return
             # The leader may have exited while background children remain.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -2231,6 +2259,11 @@ if ENABLE_TERMINAL:
                 {"error": "PTY not available on this platform (install pywinpty on Windows)"},
                 status_code=503,
             )
+
+        if execution_runtime.enabled() and not request.headers.get("x-user-id", "").strip():
+            raise HTTPException(status_code=403, detail="X-User-Id is required")
+        if execution_runtime.enabled() and _TERMINAL_BACKEND != "pty":
+            raise HTTPException(status_code=503, detail="Hard execution requires Unix PTY")
 
         # Prune dead sessions before checking limit
         if _TERMINAL_BACKEND == "pty":
@@ -2266,31 +2299,46 @@ if ENABLE_TERMINAL:
                 chat_id = request.headers.get("x-session-id")
                 session_cwd = _get_session_cwd(chat_id, fs) if chat_id else None
 
-                if fs.username:
-                    shell_cmd = [
-                        "script", "-qc",
-                        f"sudo -i -u {fs.username}",
-                        "/dev/null",
-                    ]
-                    cwd = session_cwd or start_directory(fs.home)
+                directory = session_cwd or start_directory(fs.home)
+                if execution_runtime.enabled():
+                    spawn_env = with_compute_thread_defaults({})
+                    spawn_env.setdefault("TERM", TERMINAL_TERM)
+                    with execution_runtime.queue_request(request):
+                        process = await execution_runtime.spawn_async(
+                            request.headers["x-user-id"], fs.username,
+                            ["/bin/bash", "-il"],
+                            controlling_terminal=True,
+                            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                            cwd=directory, env=spawn_env,
+                        )
                 else:
-                    shell_cmd = [os.environ.get("SHELL", "/bin/sh")]
-                    cwd = session_cwd or start_directory(fs.home)
-
-                spawn_env = sanitized_environ()
-                spawn_env.setdefault("TERM", TERMINAL_TERM)
-                process = subprocess.Popen(
-                    shell_cmd,
-                    stdin=slave_fd,
-                    stdout=slave_fd,
-                    stderr=slave_fd,
-                    cwd=cwd,
-                    env=spawn_env,
-                    start_new_session=True,
-                    # after setsid, so the pty becomes the controlling terminal
-                    preexec_fn=lambda: fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0),
-                )
-            except Exception:
+                    if fs.username:
+                        assignments = [f"{key}={value}" for key, value in compute_thread_environment().items()]
+                        shell_cmd = [
+                            "script", "-qc", shlex.join([
+                                "sudo", "-H", "-u", fs.username, "--", "env", "--",
+                                *assignments, "/bin/sh", "-c",
+                                'cd -- "$1" || exit 1; exec bash -il',
+                                "open-terminal-shell", directory,
+                            ]), "/dev/null",
+                        ]
+                        directory = None  # Enter the workspace after changing identity.
+                    else:
+                        shell_cmd = [os.environ.get("SHELL", "/bin/sh")]
+                    spawn_env = with_compute_thread_defaults(sanitized_environ())
+                    spawn_env.setdefault("TERM", TERMINAL_TERM)
+                    process = subprocess.Popen(
+                        shell_cmd,
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        cwd=directory,
+                        env=spawn_env,
+                        start_new_session=True,
+                        # after setsid, so the pty becomes the controlling terminal
+                        preexec_fn=lambda: fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0),
+                    )
+            except BaseException:
                 os.close(slave_fd)
                 os.close(master_fd)
                 raise
@@ -2310,7 +2358,7 @@ if ENABLE_TERMINAL:
 
         else:  # winpty
             shell = os.environ.get("COMSPEC", "cmd.exe")
-            spawn_env = sanitized_environ()
+            spawn_env = with_compute_thread_defaults(sanitized_environ())
             spawn_env.setdefault("TERM", TERMINAL_TERM)
             pty_proc = _WinPtyProcess.spawn(
                 [shell],
@@ -2340,11 +2388,7 @@ if ENABLE_TERMINAL:
             reader_done=False,
         )
         session["io_tasks"] = (asyncio.create_task(_read_terminal_output(session)),)
-        return {
-            "id": session_id,
-            "created_at": session["created_at"],
-            "pid": session["pid"],
-        }
+        return _terminal_response(session_id, session)
 
 
     async def _read_terminal_output(session: dict):
@@ -2384,6 +2428,14 @@ if ENABLE_TERMINAL:
             return session["process"].poll() is None
         else:
             return session["pty_process"].isalive()
+
+
+    def _terminal_response(session_id: str, session: dict) -> dict:
+        response = {"id": session_id, "created_at": session["created_at"], "pid": session["pid"]}
+        if execution_runtime.enabled() and session["backend"] == "pty":
+            if execution := execution_runtime.describe(session["process"]):
+                response["execution"] = execution
+        return response
 
 
     def _owns_terminal(session: dict, request) -> bool:
@@ -2471,11 +2523,7 @@ if ENABLE_TERMINAL:
             if not _session_is_alive(session):
                 to_remove.append(sid)
                 continue
-            result.append({
-                "id": sid,
-                "created_at": session["created_at"],
-                "pid": session["pid"],
-            })
+            result.append(_terminal_response(sid, session))
         for sid in to_remove:
             await _cleanup_session(sid)
         return result
@@ -2490,11 +2538,7 @@ if ENABLE_TERMINAL:
         if not _session_is_alive(session):
             await _cleanup_session(session_id)
             return JSONResponse({"error": "Session not found"}, status_code=404)
-        return {
-            "id": session_id,
-            "created_at": session["created_at"],
-            "pid": session["pid"],
-        }
+        return _terminal_response(session_id, session)
 
 
     @app.delete("/api/terminals/{session_id}", dependencies=[Depends(verify_api_key)], include_in_schema=False)
@@ -2502,7 +2546,7 @@ if ENABLE_TERMINAL:
         """Kill and remove a terminal session."""
         if session_id not in _terminal_sessions or not _owns_terminal(_terminal_sessions[session_id], request):
             return JSONResponse({"error": "Session not found"}, status_code=404)
-        await _cleanup_session(session_id)
+        await _cleanup_session(session_id, reason="cancelled")
         return {"status": "deleted"}
 
 
@@ -2796,7 +2840,7 @@ async def stop_session(kind: Literal["shell", "command"], session_id: str, reque
         session = _terminal_sessions.get(session_id) if ENABLE_TERMINAL else None
         if session is None or session["user_id"] != user_id:
             raise HTTPException(status_code=404, detail="Session not found")
-        await _cleanup_session(session_id)
+        await _cleanup_session(session_id, reason="cancelled")
     else:
         background_process = _processes.get(session_id)
         if background_process is None or background_process.user_id != user_id:
@@ -2815,10 +2859,10 @@ if ENABLE_NOTEBOOKS:
     app.include_router(notebooks.router)
 
 # Browser tabs share the terminal's authenticated user and chat context.
-if ENABLE_BROWSER:
+if ENABLE_BROWSER and not execution_runtime.enabled():
     from open_terminal.browser.router import router as browser_router
     app.include_router(browser_router)
 
-if ENABLE_DESKTOP:
+if ENABLE_DESKTOP and not execution_runtime.enabled():
     from open_terminal.desktop.router import router as desktop_router, available as desktop_available
     app.include_router(desktop_router, include_in_schema=desktop_available())

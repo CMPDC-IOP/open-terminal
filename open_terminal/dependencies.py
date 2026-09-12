@@ -4,6 +4,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from open_terminal import execution as execution_runtime
 from open_terminal.env import API_KEY, MULTI_USER
 from open_terminal.utils.fs import UserFS
 
@@ -37,6 +38,8 @@ def get_filesystem(request: Request) -> UserFS:
     Multi-user mode requires ``X-User-Id`` to select the user's workspace.
     Otherwise returns a plain ``UserFS`` using stdlib.
     """
+    if execution_runtime.enabled() and (not MULTI_USER or not request.headers.get("x-user-id", "").strip()):
+        raise HTTPException(status_code=403, detail="X-User-Id is required")
     if not MULTI_USER:
         return UserFS()
     user_id = request.headers.get("x-user-id")

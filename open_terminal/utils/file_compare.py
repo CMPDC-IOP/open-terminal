@@ -244,7 +244,9 @@ async def run_comparison(request, payload, fs, cwd=None):
             422: "Comparison failed. Check that the document libraries are installed and the files are readable.",
             499: "Comparison cancelled.",
         }
-        raise HTTPException(exc.status_code, messages.get(exc.status_code, exc.detail)) from exc
+        if exc.status_code not in messages:
+            raise
+        raise HTTPException(exc.status_code, messages[exc.status_code], headers=exc.headers) from exc
     result = json.loads(stdout)
     if "error" in result:
         raise HTTPException(422, result["error"])

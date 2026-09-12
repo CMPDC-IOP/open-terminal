@@ -9,7 +9,12 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
+from open_terminal import execution as execution_runtime
 from open_terminal.env import sanitized_environ
+from open_terminal.utils.compute_environment import (
+    compute_thread_environment,
+    with_compute_thread_defaults,
+)
 
 try:
     import fcntl
@@ -96,43 +101,66 @@ class ProcessRunner(ABC):
     def pid(self) -> int:
         """PID of the child process."""
 
+    @property
+    def execution_info(self) -> dict | None:
+        """Managed execution lifetime metadata, when this runner has it."""
+        return None
+
 
 class PtyRunner(ProcessRunner):
     """Spawn a command under a pseudo-terminal (Unix)."""
 
-    def __init__(self, command: str, cwd: str | None, env: dict | None, run_as_user: str | None = None):
+    def __init__(
+        self,
+        command: str,
+        cwd: str | None,
+        env: dict[str, str] | None,
+        run_as_user: str | None = None,
+        *,
+        managed_launch=None,
+    ):
         self._run_as_user = run_as_user
-        if run_as_user:
+        self._managed = managed_launch is not None
+        if not self._managed and execution_runtime.enabled():
+            raise ValueError("Hard execution requires a prepared launch")
+        if run_as_user and not self._managed:
             # Build the inner command: optionally cd first, then run the command.
             inner = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
-            # Apply explicit overrides after sudo resets the target user's environment.
+            # Install explicit overrides after sudo switches to the target user.
+            inner_env = dict(env or {})
+            inner_env.update(compute_thread_environment(sanitized_environ(env)))
             command = shlex.join([
-                "sudo", "-u", run_as_user, "--", "env", "--",
-                *(f"{key}={value}" for key, value in (env or {}).items()),
+                "sudo", "-H", "-u", run_as_user, "--", "env", "--",
+                *(f"{key}={value}" for key, value in inner_env.items()),
                 "bash", "-c", inner,
             ])
             cwd = None  # Popen runs as parent user — can't chdir into chmod 700 dirs
+            env = {
+                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG": "C.UTF-8",
+                "TERM": os.environ.get("TERM", "xterm-256color"),
+            }
+        elif not self._managed:
+            env = with_compute_thread_defaults(sanitized_environ(env))
+
         master_fd, slave_fd = pty.openpty()
         try:
             # Set a reasonable default window size (80x24).
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            self._process = subprocess.Popen(
-                command,
-                shell=True,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                cwd=cwd,
-                env=sanitized_environ(env),
-                start_new_session=True,
-            )
-        except Exception:
-            os.close(slave_fd)
+            os.set_blocking(master_fd, False)
+            stdio = {"stdin": slave_fd, "stdout": slave_fd, "stderr": slave_fd}
+            if managed_launch is not None:
+                self._process = execution_runtime.spawn_prepared(managed_launch, **stdio)
+            else:
+                self._process = subprocess.Popen(
+                    command, shell=True, cwd=cwd, env=env, start_new_session=True, **stdio,
+                )
+        except BaseException:
             os.close(master_fd)
             raise
-        os.close(slave_fd)
+        finally:
+            os.close(slave_fd)
         self._master_fd = master_fd
-        os.set_blocking(master_fd, False)
 
     async def read_output(self, log_file) -> None:
         while True:
@@ -171,6 +199,9 @@ class PtyRunner(ProcessRunner):
                 pass
 
     async def kill(self, force: bool = False) -> None:
+        if self._managed:
+            await execution_runtime.async_call(execution_runtime.stop, self._process, force=force)
+            return
         if force and self._run_as_user and os.geteuid() != 0:
             # sudo cannot forward SIGKILL. Signal the workspace members of the
             # group as their owner before killing the server-owned wrapper.
@@ -191,17 +222,27 @@ class PtyRunner(ProcessRunner):
             await asyncio.sleep(0.05)
         return self._process.returncode
 
-    def close(self) -> None:
-        if self._master_fd is not None:
-            fd, self._master_fd = self._master_fd, None
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    def close(self, *, reason: str = "completed") -> None:
+        try:
+            if self._managed:
+                execution_runtime.stop(self._process, reason=reason)
+        finally:
+            if self._master_fd is not None:
+                fd, self._master_fd = self._master_fd, None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     @property
     def pid(self) -> int:
         return self._process.pid
+
+    @property
+    def execution_info(self) -> dict | None:
+        if self._managed:
+            return execution_runtime.describe(self._process)
+        return None
 
 
 class PipeRunner(ProcessRunner):
@@ -211,9 +252,11 @@ class PipeRunner(ProcessRunner):
         self._process: asyncio.subprocess.Process = None  # type: ignore[assignment]
         self._command = command
         self._cwd = cwd
-        self._env = sanitized_environ(env)
+        self._env = with_compute_thread_defaults(sanitized_environ(env))
 
     async def start(self) -> None:
+        if execution_runtime.enabled():
+            raise RuntimeError("Hard execution requires the managed Unix PTY runner")
         self._process = await asyncio.create_subprocess_shell(
             self._command,
             start_new_session=os.name != "nt",
@@ -291,7 +334,7 @@ class WinPtyRunner(ProcessRunner):
     """Spawn a command under a Windows pseudo-terminal (ConPTY via pywinpty)."""
 
     def __init__(self, command: str, cwd: str | None, env: dict | None):
-        spawn_env = sanitized_environ(env)
+        spawn_env = with_compute_thread_defaults(sanitized_environ(env))
 
         shell = windows_command_shell(spawn_env)
         executable = shutil.which(shell, path=spawn_env.get("PATH"))
@@ -362,10 +405,27 @@ class WinPtyRunner(ProcessRunner):
 async def create_runner(
     command: str,
     cwd: str | None,
-    env: dict | None,
+    env: dict[str, str] | None,
     run_as_user: str | None = None,
+    owner: str | None = None,
 ) -> ProcessRunner:
-    """Factory: create a PTY runner on Unix, WinPTY runner on Windows, or pipe fallback."""
+    """Create a Unix PTY, WinPTY, or pipe runner with explicit environment overrides."""
+    if execution_runtime.enabled():
+        if not _PTY_AVAILABLE:
+            raise RuntimeError("Hard execution requires the Unix PTY backend")
+        launch = await execution_runtime.prepare_async(
+            owner, run_as_user, ["/bin/bash", "-c", command],
+            cwd=cwd, env=with_compute_thread_defaults(env or {}),
+        )
+        try:
+            return await execution_runtime.async_call(
+                PtyRunner, command, cwd, env, run_as_user=run_as_user,
+                managed_launch=launch,
+                cleanup=lambda instance: instance.close(reason="cancelled"),
+            )
+        except BaseException:
+            await execution_runtime.async_call(launch.abort)
+            raise
     if _PTY_AVAILABLE:
         return PtyRunner(command, cwd, env, run_as_user=run_as_user)
     if _WINPTY_AVAILABLE:

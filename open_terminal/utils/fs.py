@@ -23,6 +23,8 @@ import aiofiles
 import aiofiles.os
 from starlette.responses import FileResponse
 
+from open_terminal.env import sanitized_environ
+from open_terminal.utils.service_processes import run_helper
 from open_terminal.utils.limits import CHUNK_SIZE, run_io
 
 
@@ -227,12 +229,12 @@ class UserFS:
             if in_home and (await aiofiles.os.stat(self.home)).st_gid == os.getegid():
                 group = os.getegid()
             await asyncio.to_thread(
-                subprocess.run,
+                run_helper,
                 ["sudo", "chown", f"{self.username}:{group}", "--", path],
                 check=True, capture_output=True,
             )
             await asyncio.to_thread(
-                subprocess.run,
+                run_helper,
                 ["sudo", "chmod", "g+rw", path],
                 check=True, capture_output=True,
             )
@@ -252,7 +254,7 @@ class UserFS:
             return
         # Create as the provisioned user to bypass 755 restrictions.
         await asyncio.to_thread(
-            subprocess.run,
+            run_helper,
             ["sudo", "-u", self.username, "mkdir", "-p", path],
             check=True, capture_output=True,
         )
@@ -261,7 +263,7 @@ class UserFS:
         home = os.path.normpath(self.home)
         while target != home and target.startswith(home + "/"):
             await asyncio.to_thread(
-                subprocess.run,
+                run_helper,
                 ["sudo", "chmod", "2770", target],
                 check=True, capture_output=True,
             )
@@ -352,10 +354,10 @@ class UserFS:
                 for offset in range(0, len(entries), 256):
                     batch = entries[offset:offset + 256]
                     try:
-                        result = subprocess.run(
+                        result = run_helper(
                             ["stat", "-L", r"--printf=%n\0%.9W\0", "--", *[e["name"] for e in batch]],
                             cwd=path, capture_output=True, timeout=10,
-                            env={**os.environ, "LC_ALL": "C"},
+                            env=sanitized_environ({"LC_ALL": "C"}),
                         )
                         if result.returncode and not result.stdout:
                             break
