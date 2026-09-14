@@ -5,7 +5,6 @@ to a dedicated Linux account. Commands run as that user. The file API accesses
 its workspace through Unix group permissions.
 """
 
-import fcntl
 import grp
 import hashlib
 import logging
@@ -18,10 +17,20 @@ import stat
 import subprocess
 import sys
 
-log = logging.getLogger(__name__)
+from open_terminal.utils.identity_paths import repair_home
+from open_terminal.utils.identity_store import (
+    IdentityConflictError,
+    IdentityRecord,
+    IdentityStoreError,
+    get_identity_store,
+)
 
-# In-memory cache: upstream user-id → (os_username, home_dir)
-_user_cache: dict[str, tuple[str, str]] = {}
+log = logging.getLogger(__name__)
+MAX_USER_ID_LENGTH = 256
+
+
+class ProvisioningError(RuntimeError):
+    """Transient failure while preparing an OS account."""
 
 
 def _run_privileged(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -56,6 +65,18 @@ def check_environment() -> None:
             "or sudo to be installed. Use the standard image, run with "
             "user: '0:0', or use Terminals for container-per-user isolation."
         )
+    store = get_identity_store()
+    try:
+        if os.geteuid() != 0:
+            _run_privileged([
+                sys.executable, "-I", "-m", "open_terminal.utils.identity_store",
+                "--initialize", str(store.path.parent), str(os.geteuid()), str(os.getegid()),
+            ])
+        store._ensure_directory()
+    except (OSError, subprocess.CalledProcessError, IdentityStoreError) as exc:
+        raise RuntimeError(
+            f"OPEN_TERMINAL_MULTI_USER cannot write the identity registry at {store.path}: {exc}"
+        ) from exc
 
 
 def sanitize_username(user_id: str) -> str:
@@ -82,23 +103,97 @@ def sanitize_username(user_id: str) -> str:
     return name
 
 
-def _allocate_uid(username: str, homes: dict[str, os.stat_result]) -> int:
-    # useradd -U creates a private group. Reserve both namespaces, including
-    # homes whose owners have not logged into this container yet.
-    used = {g.gr_gid for g in grp.getgrall()}
-    for pw in pwd.getpwall():
-        used.update((pw.pw_uid, pw.pw_gid))
-    used.update((os.geteuid(), os.getegid()))
-    for name, info in homes.items():
-        if name != username:
-            used.update((info.st_uid, info.st_gid))
-    persisted = homes.get(username)
-    if persisted and 1000 <= persisted.st_uid <= 60000 and persisted.st_uid not in used:
-        return persisted.st_uid
-    for uid in range(1000, 60001):
-        if uid not in used:
-            return uid
-    raise RuntimeError("No free workspace UID/GID")
+def _select_username(user_id: str, bound: dict[str, str], home_root):
+    base = sanitize_username(user_id)
+    if base not in bound and base != "user":
+        try:
+            account = pwd.getpwnam(base)
+        except KeyError:
+            return base, None
+        try:
+            group = grp.getgrgid(account.pw_gid)
+        except KeyError:
+            pass
+        else:
+            if (
+                account.pw_dir == str(home_root / base)
+                and account.pw_uid >= 1000
+                and account.pw_uid not in (os.getuid(), os.geteuid())
+                and account.pw_gid >= 1000
+                and group.gr_name == base
+            ):
+                return base, account
+
+    # Keep compatibility with the original suffix on the first collision.
+    suffix = int(hashlib.sha256(user_id.encode()).hexdigest()[:4], 16)
+    for offset in range(0x10000):
+        candidate = f"{base}{(suffix + offset) % 0x10000:04x}"
+        if candidate not in bound and not os.path.lexists(home_root / candidate):
+            try:
+                pwd.getpwnam(candidate)
+            except KeyError:
+                return candidate, None
+    raise IdentityConflictError(f"no alternate workspace account available for {base!r}")
+
+
+def _ensure_group(record: IdentityRecord) -> None:
+    try:
+        group = grp.getgrnam(record.username)
+        if group.gr_gid != record.gid:
+            raise IdentityConflictError(
+                f"group {record.username!r} exists with GID {group.gr_gid}, "
+                f"expected {record.gid}"
+            )
+        return
+    except KeyError:
+        pass
+    try:
+        group = grp.getgrgid(record.gid)
+        raise IdentityConflictError(
+            f"GID {record.gid} exists as group {group.gr_name!r}, "
+            f"expected {record.username!r}"
+        )
+    except KeyError:
+        pass
+    try:
+        _run_privileged(["groupadd", "-g", str(record.gid), "--", record.username])
+    except subprocess.CalledProcessError as exc:
+        raise ProvisioningError(
+            f"groupadd failed for {record.username!r} (gid {record.gid}): "
+            f"exit {exc.returncode}"
+        ) from exc
+
+
+def _ensure_account(
+    record: IdentityRecord, home: str, account: pwd.struct_passwd | None
+) -> pwd.struct_passwd:
+    if account is None:
+        try:
+            foreign = pwd.getpwuid(record.uid)
+        except KeyError:
+            pass
+        else:
+            raise IdentityConflictError(f"UID {record.uid} is already used by account {foreign.pw_name!r}")
+        _ensure_group(record)
+        try:
+            # The descriptor-anchored repair creates and initializes the directory.
+            _run_privileged([
+                "useradd", "-M", "-d", home, "-u", str(record.uid),
+                "-g", str(record.gid), "-s", "/bin/bash", "--", record.username,
+            ])
+            account = pwd.getpwnam(record.username)
+        except (KeyError, subprocess.CalledProcessError) as exc:
+            raise ProvisioningError(f"could not create account {record.username!r}") from exc
+    if (account.pw_uid, account.pw_gid) != (record.uid, record.gid):
+        raise IdentityConflictError(
+            f"account {record.username!r} exists with UID/GID "
+            f"{account.pw_uid}/{account.pw_gid}, registry requires "
+            f"{record.uid}/{record.gid}; refusing to proceed"
+        )
+    if account.pw_dir != home:
+        raise IdentityConflictError(f"account {record.username!r} has an unexpected home directory")
+    _ensure_group(record)
+    return account
 
 
 def _workspace_gid(home: str, pw: pwd.struct_passwd, group: grp.struct_group) -> int:
@@ -116,7 +211,7 @@ def _workspace_gid(home: str, pw: pwd.struct_passwd, group: grp.struct_group) ->
     # Local volumes with working supplementary groups keep their existing layout.
     # AUTH_SYS preserves the primary GID even when NFS replaces supplementary groups.
     if pw.pw_gid in os.getgroups():
-        mount = home if os.path.lexists(home) else "/home"
+        mount = home if os.path.lexists(home) else os.path.dirname(home)
         fs_type = subprocess.check_output(["stat", "-f", "-c", "%T", "--", mount], text=True).strip()
         if fs_type not in ("nfs", "nfs4"):
             return pw.pw_gid
@@ -132,145 +227,88 @@ def _workspace_gid(home: str, pw: pwd.struct_passwd, group: grp.struct_group) ->
     return gid
 
 
-def _migrate_children(home_fd, owner, uid, private_gid, gid):
-    def fail(error):
-        raise error
-
-    # Leave the top-level directory for the caller to mark complete. fwalk
-    # anchors traversal to directory FDs and does not follow directory symlinks.
-    for _, dirs, files, parent in os.fwalk(".", dir_fd=home_fd, onerror=fail):
-        for name in dirs + files:
-            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
-            try:
-                info = os.fstat(fd)
-                if info.st_dev != owner.st_dev:
-                    if name in dirs:
-                        dirs.remove(name)
-                    continue
-                if info.st_uid not in (owner.st_uid, uid):
-                    continue
-                # The procfs handle names the pinned inode, including for a
-                # symlink. Renames during a repair cannot redirect the chown.
-                handle = f"/proc/self/fd/{fd}"
-                group = gid if info.st_gid in (owner.st_gid, private_gid) else info.st_gid
-                if (info.st_uid, info.st_gid) != (uid, group):
-                    os.chown(handle, uid, group)
-                if gid != private_gid and group == gid and stat.S_ISDIR(info.st_mode):
-                    # Imported directories can lack setgid. Their shell-created
-                    # children must inherit the group used by the NFS client.
-                    mode = stat.S_IMODE(os.fstat(fd).st_mode)
-                    if not mode & stat.S_ISGID:
-                        os.chmod(handle, mode | stat.S_ISGID)
-            finally:
-                os.close(fd)
-
-
-def _repair_home(home, uid, private_gid, gid):
-    try:
-        os.mkdir(home, 0o700)
-    except FileExistsError:
-        pass
-    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        owner = os.fstat(fd)
-        if (owner.st_uid, owner.st_gid) != (uid, gid):
-            _migrate_children(fd, owner, uid, private_gid, gid)
-            # Commit the home ownership last so a failed traversal is retried.
-            os.fchown(fd, uid, gid)
-        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o2770:
-            os.fchmod(fd, 0o2770)
-    finally:
-        os.close(fd)
-
-
-def _repair_ownership(home: str, pw: pwd.struct_passwd, gid: int) -> None:
-    try:
-        info = os.lstat(home)
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISDIR(info.st_mode):
-            raise RuntimeError(f"Expected a workspace directory at {home}")
-        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (pw.pw_uid, gid, 0o2770):
-            return
-
-    _run_privileged([sys.executable, "-I", __file__, home, str(pw.pw_uid), str(pw.pw_gid), str(gid)])
-
-
-def _prepare_home(username: str) -> str:
-    if not username or username in (".", "..") or "/" in username:
-        raise ValueError(f"Invalid workspace account name {username!r}")
-    if username == "user":
-        raise RuntimeError(f"Refusing to use reserved account {username!r}")
-    home = f"/home/{username}"
-    try:
-        pw = pwd.getpwnam(username)
-    except KeyError:
-        with os.scandir("/home") as entries:
-            homes = {
-                entry.name: entry.stat(follow_symlinks=False)
-                for entry in entries if entry.is_dir(follow_symlinks=False)
-            }
-        if os.path.lexists(home) and username not in homes:
-            raise RuntimeError(f"Expected a workspace directory at {home}")
-        uid = _allocate_uid(username, homes)
-        log.info("Provisioning OS user %s with UID %s", username, uid)
-        _run_privileged(["useradd", "-m", "-U", "-u", str(uid), "-s", "/bin/bash", "--", username])
-        pw = pwd.getpwnam(username)
-
-    if pw.pw_uid < 1000 or pw.pw_uid in (os.getuid(), os.geteuid()):
-        raise RuntimeError(f"Refusing to use reserved account {username!r}")
-    try:
-        group = grp.getgrgid(pw.pw_gid)
-    except KeyError:
-        return pw.pw_dir
-    if pw.pw_dir != home or pw.pw_gid < 1000 or group.gr_name != username:
-        # Externally managed accounts keep their administrator-configured home.
-        return pw.pw_dir
-    _repair_ownership(home, pw, _workspace_gid(home, pw, group))
-
+def _prepare_docker_membership(username: str, pw: pwd.struct_passwd) -> None:
     # If the Docker socket is mounted, add the new user to its group
     # so docker commands work without sudo (mirrors entrypoint.sh).
-    _DOCKER_SOCK = "/var/run/docker.sock"
-    if os.path.exists(_DOCKER_SOCK):
-        sock_gid = os.stat(_DOCKER_SOCK).st_gid
+    docker_socket = "/var/run/docker.sock"
+    if os.path.exists(docker_socket):
+        sock_gid = os.stat(docker_socket).st_gid
         try:
             sock_group = grp.getgrgid(sock_gid).gr_name
             if sock_gid in os.getgrouplist(username, pw.pw_gid):
-                return home
+                return
             _run_privileged(["usermod", "-aG", sock_group, username])
             log.info("Added %s to Docker socket group '%s'", username, sock_group)
         except (KeyError, subprocess.CalledProcessError) as exc:
             log.warning("Could not add %s to Docker socket group: %s", username, exc)
-    return home
 
 
-def ensure_os_user(username: str) -> str:
-    """Serialize ID allocation and repair across request threads and workers."""
-    # Lock a stable local inode. useradd replaces /etc/passwd during updates.
-    fd = os.open("/etc", os.O_RDONLY | os.O_DIRECTORY)
+def _home_stat(home: str) -> os.stat_result | None:
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return _prepare_home(username)
-    finally:
-        os.close(fd)
+        info = os.stat(home, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise IdentityStoreError(f"Expected a workspace directory at {home}")
+    return info
+
+
+def _home_ready(home: str, uid: int, gid: int) -> bool:
+    info = _home_stat(home)
+    return info is not None and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (uid, gid, 0o2770)
+
+
+def ensure_os_user(user_id: str) -> IdentityRecord:
+    """Bind the full user ID and prepare its workspace before returning."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise IdentityStoreError("X-User-Id must be a non-empty string")
+    if len(user_id) > MAX_USER_ID_LENGTH:
+        raise IdentityStoreError("X-User-Id exceeds 256 characters")
+
+    store = get_identity_store()
+    with store.operation():
+        record = store.get(user_id)
+        if record is None:
+            username, existing = _select_username(user_id, store.usernames(), store.home_root)
+            home = _home_stat(str(store.home_root / username))
+            record = store.allocate(
+                user_id, username,
+                adopt_uid=existing.pw_uid if existing else None,
+                adopt_gid=existing.pw_gid if existing else None,
+                legacy_uid=home.st_uid if home is not None and existing is None else None,
+            )
+
+        home = str(store.home_root / record.username)
+        _home_stat(home)
+        try:
+            account = pwd.getpwnam(record.username)
+        except KeyError:
+            account = None
+            if record.state != "provisioning":
+                record = store.mark(user_id, "provisioning")
+        try:
+            account = _ensure_account(record, home, account)
+            group = grp.getgrgid(account.pw_gid)
+            gid = _workspace_gid(home, account, group)
+            if not _home_ready(home, record.uid, gid):
+                if record.state != "provisioning":
+                    record = store.mark(user_id, "provisioning")
+                if os.geteuid() == 0:
+                    repair_home(store.home_root, record.username, record.uid, record.gid, gid)
+                else:
+                    _run_privileged([
+                        sys.executable, "-I", "-m", "open_terminal.utils.identity_paths",
+                        str(store.home_root), record.username, str(record.uid), str(record.gid), str(gid),
+                    ])
+                if not _home_ready(home, record.uid, gid):
+                    raise ProvisioningError(f"ownership repair did not persist for {home}")
+            _prepare_docker_membership(record.username, account)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ProvisioningError(f"could not prepare workspace for {record.username!r}") from exc
+        return record if record.state == "ready" else store.mark(user_id, "ready")
 
 
 def resolve_user(user_id: str) -> tuple[str, str]:
-    """Map an upstream user ID to an OS user, provisioning if needed.
-
-    Returns ``(username, home_dir)``.  Results are cached in-memory so
-    repeated requests for the same user skip the syscall / subprocess.
-    """
-    cached = _user_cache.get(user_id)
-    if cached is not None:
-        return cached
-
-    username = sanitize_username(user_id)
-    home_dir = ensure_os_user(username)
-    _user_cache[user_id] = (username, home_dir)
-    return username, home_dir
-
-
-if __name__ == "__main__":
-    _repair_home(sys.argv[1], *map(int, sys.argv[2:]))
+    """Map an upstream user ID to its prepared OS user and home."""
+    record = ensure_os_user(user_id)
+    return record.username, str(get_identity_store().home_root / record.username)
