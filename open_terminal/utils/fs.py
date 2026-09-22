@@ -54,6 +54,8 @@ class TemporaryFileResponse(FullFileResponse):
                 pass
 
 
+MAX_READ_LINES = 2000
+MAX_READ_BYTES = 50 * 1024
 _LINE_BREAK = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
@@ -116,35 +118,84 @@ def read_text_range(path, start_line=None, end_line=None):
     return {"total_lines": total, "content": selected.getvalue()}
 
 
-def _build_text_file_response(path, display_path, start_line=None, end_line=None, normalize_newlines=True):
-    """Build the original JSON response on disk, including arbitrarily long lines."""
-    fd, temporary = tempfile.mkstemp(suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output, open(path, encoding="utf-8", newline=None if normalize_newlines else "") as source:
-            output.write('{"path":' + json.dumps(display_path) + ',"content":"')
-            total = 0
-            for total, chunk in text_chunks(source):
-                if total >= (start_line or 1) and (end_line is None or total <= end_line):
-                    output.write(json.dumps(chunk, ensure_ascii=False)[1:-1])
-            output.write('","total_lines":' + str(total) + '}')
-        return TemporaryFileResponse(temporary, media_type="application/json")
-    except BaseException:
-        os.unlink(temporary)
-        raise
+def read_text_page(
+    source,
+    start_line=1,
+    end_line=None,
+    start_column=1,
+    *,
+    max_lines=MAX_READ_LINES,
+    max_bytes=MAX_READ_BYTES,
+):
+    """Return a bounded text page with a Unicode character cursor."""
+    if max_lines < 1 or max_bytes < 4:
+        raise ValueError("Page limits must allow a line and any UTF-8 character")
+
+    last_line = start_line + max_lines - 1
+    if end_line is not None:
+        last_line = min(end_line, last_line)
+
+    total_lines = line = 0
+    column = 1
+    pieces = []
+    returned_bytes = 0
+    output_end_line = None
+    next_position = None
+    reason = None
+    start_found = start_column == 1
+
+    # Scan the whole file to count all lines and validate UTF-8.
+    for total_lines, chunk in text_chunks(source):
+        if total_lines < start_line or next_position is not None:
+            continue
+        if line != total_lines:
+            line, column = total_lines, 1
+        if line > last_line:
+            next_position = (line, column)
+            reason = "lines"
+            continue
+        if line == start_line:
+            skip = max(0, start_column - column)
+            if skip >= len(chunk):
+                column += len(chunk)
+                continue
+            start_found = True
+            chunk = chunk[skip:]
+            column += skip
+
+        encoded = chunk.encode("utf-8")
+        remaining = max_bytes - returned_bytes
+        if len(encoded) > remaining:
+            chunk = encoded[:remaining].decode("utf-8", errors="ignore")
+            encoded = chunk.encode("utf-8")
+            next_position = (line, column + len(chunk))
+            reason = "bytes"
+        if chunk:
+            pieces.append(chunk)
+            returned_bytes += len(encoded)
+            output_end_line = line
+            column += len(chunk)
+
+    if not start_found:
+        raise ValueError("start_column is beyond the requested line")
+
+    return {
+        "total_lines": total_lines,
+        "content": "".join(pieces),
+        "start_line": start_line,
+        "start_column": start_column,
+        "end_line": output_end_line,
+        "returned_bytes": returned_bytes,
+        "truncated": next_position is not None,
+        "truncation_reason": reason,
+        "next_start_line": next_position[0] if next_position else None,
+        "next_start_column": next_position[1] if next_position else None,
+    }
 
 
-async def text_file_response(*args):
-    task = asyncio.create_task(asyncio.to_thread(_build_text_file_response, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            response = await task
-        except Exception:
-            pass
-        else:
-            os.unlink(response.path)
-        raise
+def read_text_file_page(path, start_line, end_line, start_column, normalize_newlines=True):
+    with open(path, encoding="utf-8", newline=None if normalize_newlines else "") as source:
+        return read_text_page(source, start_line, end_line, start_column)
 
 
 class UserFS:
