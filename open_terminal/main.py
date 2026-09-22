@@ -40,7 +40,7 @@ from open_terminal.dependencies import get_filesystem, matches_api_key, verify_a
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
-from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
+from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, read_text_file_page, line_range_offsets
 from open_terminal.utils.limits import (CHUNK_SIZE, NormalizeNullQueryMiddleware, run_io, run_worker)
 from open_terminal.utils.compute_environment import compute_thread_environment, with_compute_thread_defaults
 from open_terminal.utils.service_processes import HelpersBusy
@@ -940,7 +940,7 @@ async def compare_files(http_request: Request, payload: CompareRequest, fs: User
     "/files/read",
     operation_id="read_file",
     summary="Read a file",
-    description="Read a file and return its contents. Supports text files and images (PNG, JPEG, WebP, etc.). For text files you can optionally request a specific line range. Images are returned as binary so you can view and analyze them directly. Use display_file to show a file to the user.",
+    description="Read a file. Text and extracted documents return at most 2,000 lines or 50 KiB of UTF-8 content, including with a line range. When truncated is true, pass next_start_line and next_start_column as start_line and start_column to continue. Columns count Unicode characters. Images are returned as binary. Use display_file to show the file to the user.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "File not found."},
@@ -955,19 +955,35 @@ async def read_file(
         None, description="First line to return (1-indexed, inclusive). Defaults to the beginning of the file.", ge=1
     ),
     end_line: Optional[int] = Query(
-        None, description="Last line to return (1-indexed, inclusive). Defaults to the end of the file.", ge=1
+        None, description="Last line to return (1-indexed, inclusive), subject to the page limits.", ge=1
     ),
     fs: UserFS = Depends(get_filesystem),
+    start_column: int = Query(
+        1, description="First Unicode character in start_line (1-indexed). Use next_start_column to resume a long line.", ge=1
+    ),
 ):
+    start_line = start_line or 1
+    if end_line is not None and end_line < start_line:
+        raise HTTPException(400, "end_line must be greater than or equal to start_line")
+
     session_id = http_request.headers.get("x-session-id")
     session_cwd = _get_session_cwd(session_id, fs) if session_id else None
     target = fs.resolve_path(path, cwd=session_cwd)
     if not await fs.isfile(target):
         raise HTTPException(status_code=404, detail="File not found")
 
+    async def read_page(source, normalize_newlines=True):
+        try:
+            page = await run_io(read_text_file_page, source, start_line, end_line, start_column, normalize_newlines)
+        except UnicodeDecodeError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"path": target, **page}
+
     fs._check_path(target)
     try:
-        return await text_file_response(target, target, start_line, end_line)
+        return await read_page(target)
     except UnicodeDecodeError:
         pass
 
@@ -988,7 +1004,7 @@ async def read_file(
                 if result.get("error_type") == "PermissionError":
                     raise PermissionError(result["error"])
                 raise ValueError(result["error"])
-            return await text_file_response(extracted_path, target, start_line, end_line, False)
+            return await read_page(extracted_path, normalize_newlines=False)
         finally:
             os.unlink(extracted_path)
     if any(mime.startswith(prefix) for prefix in BINARY_FILE_MIME_PREFIXES):
