@@ -92,6 +92,13 @@ ssh user@host open-terminal bridge /path/to/private-directory/api.sock
 
 Use the dedicated **Open Terminal** section to get the file browser and terminal panel. Compare [connection modes](docs/deployment.md#connecting-to-open-webui), or see the [connection guide](https://docs.openwebui.com/features/open-terminal/setup/connecting/) for Docker networking and personal connections.
 
+The `read_file` tool (`GET /files/read`) returns text and extracted documents in pages of at most
+2,000 lines or 50 KiB of UTF-8 content. These limits also apply to explicit line ranges. If
+`truncated` is true, pass `next_start_line` and `next_start_column` as `start_line` and
+`start_column` to continue. Lines and Unicode character columns are 1-indexed. Read all
+pages when you need the complete text. Images remain binary responses, and raw previews
+and downloads use `/files/view`.
+
 ## Configuration
 
 ### Coding agents in chat
