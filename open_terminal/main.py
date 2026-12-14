@@ -23,6 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import quote as url_quote, unquote
 
@@ -186,6 +187,7 @@ async def _preview_pdf(target: str, username: str | None = None) -> str | None:
             options["user"] = account.pw_uid
         await run_worker([
             libreoffice, "--headless", "--nologo", "--nofirststartwizard",
+            f"-env:UserInstallation={Path(tmpdir).as_uri()}/profile",
             "--nodefault", "--nolockcheck", "--convert-to", "pdf", "--outdir", tmpdir, target,
         ], **options)
         pdf = os.path.join(tmpdir, os.path.splitext(os.path.basename(target))[0] + ".pdf")
