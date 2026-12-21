@@ -88,6 +88,9 @@ def main() -> None:
         json.dump(data, stream)
     _trusted_path(target)
     os.environ['OPEN_TERMINAL_EXECUTION_POLICY_FILE'] = str(target)
+    from .tmp_cleanup import prepare_tmp
+
+    prepare_tmp()
     (execution / 'cgroup.procs').write_text(str(os.getpid()))
     os.execvp(
         'capsh', ['capsh', '--drop=cap_sys_admin', '--', '-c', 'exec /app/entrypoint.sh "$@"', '--', *sys.argv[1:]]

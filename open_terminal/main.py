@@ -248,8 +248,15 @@ app = FastAPI(
     description="A remote machine API.",
     version=_pkg_version("open-terminal"),
 )
+_tmp_mount_id = None
 if not execution_runtime.enabled():
     app.include_router(agent_router)
+elif MULTI_USER:
+    from open_terminal.execution import tmp_cleanup
+
+    _tmp_mount_id = tmp_cleanup.container_mount_id()
+    if _tmp_mount_id:
+        app.add_middleware(tmp_cleanup.RequestActivityMiddleware)
 app.include_router(tunnel.router)
 app.add_middleware(NormalizeNullQueryMiddleware)
 app.add_middleware(
@@ -519,6 +526,7 @@ def _cleanup_log_files(active_paths):
 
 
 async def _maintenance_loop():
+    last_tmp_check = time.monotonic()
     while True:
         if not execution_runtime.enabled():
             await agent_sessions.maintain()
@@ -533,6 +541,14 @@ async def _maintenance_loop():
             await run_io(_cleanup_log_files, active)
         except OSError as exc:
             log.warning("Log retention cleanup failed: %s", exc)
+        if _tmp_mount_id and time.monotonic() - last_tmp_check >= 6 * 60 * 60:
+            last_tmp_check = time.monotonic()
+            try:
+                removed = await run_io(tmp_cleanup.sweep, _tmp_mount_id)
+                if removed:
+                    log.info("Removed %d stale /tmp files", removed)
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                log.warning("Skipping /tmp cleanup: %s", exc)
         await asyncio.sleep(60)
 
 
